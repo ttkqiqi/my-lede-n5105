@@ -1,0 +1,113 @@
+name: Build LEDE N5105 UEFI
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_patch:
+        description: "Optional note for this build"
+        required: false
+        default: "manual"
+
+permissions:
+  contents: write
+
+env:
+  REPO_URL: https://github.com/coolsnowwolf/lede
+  REPO_BRANCH: master
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pyelftools python3-setuptools qemu-utils rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget \
+            xmlto xxd zlib1g-dev
+
+      - name: Clone LEDE source
+        run: |
+          git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
+          echo "=== LEDE HEAD ==="
+          git -C openwrt log -1 --oneline
+
+      - name: Verify uhttpd security patch (CVE-2026-114015)
+        run: |
+          UHTTPD_MK="openwrt/package/network/services/uhttpd/Makefile"
+          echo "=== uhttpd Makefile ==="
+          grep -E 'PKG_SOURCE_DATE|PKG_SOURCE_VERSION|PKG_RELEASE' "$UHTTPD_MK"
+          UHTTPD_DATE=$(grep '^PKG_SOURCE_DATE:=' "$UHTTPD_MK" | cut -d= -f2 | tr -d '[:space:]')
+          if [[ "$UHTTPD_DATE" < "2026-11-05" ]]; then
+            echo "ERROR: uhttpd PKG_SOURCE_DATE=$UHTTPD_DATE is older than 2026-11-05 (CVE-2026-114015 not patched)!"
+            exit 1
+          fi
+          echo "OK: uhttpd source date $UHTTPD_DATE >= 2026-11-05"
+
+      - name: Run diy-part1.sh (add PassWall feeds)
+        working-directory: openwrt
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/diy-part1.sh"
+          "$GITHUB_WORKSPACE/diy-part1.sh"
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load seed.config and run diy-part2.sh
+        working-directory: openwrt
+        run: |
+          cp -f "$GITHUB_WORKSPACE/seed.config" .config
+          chmod +x "$GITHUB_WORKSPACE/diy-part2.sh"
+          "$GITHUB_WORKSPACE/diy-part2.sh"
+          make defconfig
+
+      - name: Download source packages
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} \;
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          echo "$(nproc) thread compile"
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Collect UEFI firmware artifacts
+        run: |
+          mkdir -p out
+          find openwrt/bin/targets/x86/64/ -maxdepth 1 \( \
+            -name '*combined-efi.img.gz' -o \
+            -name '*sha256sums*' -o \
+            -name '*.manifest' \
+          \) -exec cp -v {} out/ \;
+          ls -lh out/
+          echo "=== Verify uhttpd in manifest ==="
+          grep -E '^uhttpd' out/*.manifest || true
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lede-n5105-uefi-${{ github.run_number }}
+          path: out/
+          retention-days: 30
