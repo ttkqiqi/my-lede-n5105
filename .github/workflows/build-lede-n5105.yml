@@ -19,14 +19,20 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: Free disk space and add swap
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 4G /swapfile || true
+          sudo chmod 600 /swapfile || true
+          sudo mkswap /swapfile || true
+          sudo swapon /swapfile || true
+          free -h
           df -h
 
       - name: Install build dependencies
@@ -80,6 +86,8 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/diy-part2.sh"
           "$GITHUB_WORKSPACE/diy-part2.sh"
           make defconfig
+          echo "=== Check for any Rust-dependent packages ==="
+          grep -iE 'rust|shadowsocks-rust|tuic|naive' .config | grep '=y' || echo "OK: no rust packages enabled"
 
       - name: Download source packages
         working-directory: openwrt
